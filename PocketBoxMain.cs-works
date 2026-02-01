@@ -1,0 +1,276 @@
+using System;
+using System.Reflection;
+using System.Linq;
+using BepInEx;
+using BepInEx.Configuration;
+using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.Injection;
+using UnityEngine;
+
+namespace PocketBoxPlugin
+{
+    [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
+    public sealed class PocketBoxMain : BasePlugin
+    {
+        public const string PluginGuid = "PocketBoxPlugin";
+        public const string PluginName = "PocketBoxPlugin";
+        public const string PluginVersion = "0.5.1";
+
+        internal static PocketBoxMain Instance;
+        internal new ManualLogSource Log => base.Log;
+
+        internal ConfigEntry<float> RayDistance;
+
+        public override void Load()
+        {
+            Instance = this;
+
+            RayDistance = Config.Bind("Tuning", "RayDistance", 10.0f,
+                "How far the aim raycast should reach.");
+
+            ClassInjector.RegisterTypeInIl2Cpp<SpawnBoxBehaviour>();
+
+            var go = new GameObject("PocketBoxPlugin.Host");
+            UnityEngine.Object.DontDestroyOnLoad(go);
+            go.hideFlags = HideFlags.HideAndDontSave;
+            go.AddComponent(Il2CppType.Of<SpawnBoxBehaviour>());
+
+            Log.LogInfo($"{PluginName} {PluginVersion} loaded.");
+        }
+    }
+
+    public sealed class SpawnBoxBehaviour : MonoBehaviour
+    {
+        public SpawnBoxBehaviour(global::System.IntPtr ptr) : base(ptr) { }
+
+        private PlayerInteraction _interaction;
+        private BoxGenerator _boxGen;
+        private float _lastHeartbeat;
+
+        // Input System reflection cache
+        private bool _inputInitTried;
+        private bool _inputSystemAvailable;
+        private Type _keyboardType;
+        private PropertyInfo _keyboardCurrentProp;
+
+        private void Start()
+        {
+            PocketBoxMain.Instance.Log.LogInfo("[PB] Start() ran.");
+        }
+
+        private void Update()
+        {
+            if (Time.time - _lastHeartbeat > 3f)
+            {
+                _lastHeartbeat = Time.time;
+                PocketBoxMain.Instance.Log.LogInfo("[PB] Heartbeat: Update running.");
+            }
+
+            if (_interaction == null)
+            {
+                _interaction = FindObjectOfType<PlayerInteraction>();
+                if (_interaction != null)
+                    PocketBoxMain.Instance.Log.LogInfo("[PB] Found PlayerInteraction.");
+            }
+
+            if (_boxGen == null)
+            {
+                _boxGen = NoktaSingleton<BoxGenerator>.Instance;
+                if (_boxGen != null)
+                    PocketBoxMain.Instance.Log.LogInfo("[PB] Found BoxGenerator.");
+            }
+
+            if (_interaction == null || _boxGen == null)
+                return;
+
+            // Test and spawn via Input System
+            bool testPressed = IsInputSystemKeyPressedThisFrame("f7Key");
+            bool spawnPressed = IsInputSystemKeyPressedThisFrame("f8Key") || IsInputSystemKeyPressedThisFrame("insertKey");
+
+            if (testPressed)
+                PocketBoxMain.Instance.Log.LogInfo("[PB] Test key detected (F7).");
+
+            if (!spawnPressed)
+                return;
+
+            PocketBoxMain.Instance.Log.LogInfo("[PB] Spawn trigger detected (F8/Insert).");
+
+            var cam = Camera.main;
+            if (cam == null)
+            {
+                PocketBoxMain.Instance.Log.LogInfo("[PB] Camera.main is NULL.");
+                return;
+            }
+
+            var label = GetAimedLabelByScanningAllHits(cam);
+            if (label == null)
+            {
+                PocketBoxMain.Instance.Log.LogInfo("[PB] No Label found along ray (scanned all hits).");
+                return;
+            }
+
+            int productId = ResolveProductId(label);
+            PocketBoxMain.Instance.Log.LogInfo("[PB] ProductID=" + productId);
+            if (productId <= 0) return;
+
+            var product = NoktaSingleton<IDManager>.Instance.ProductSO(productId);
+            if (product == null)
+            {
+                PocketBoxMain.Instance.Log.LogInfo("[PB] ProductSO null for id=" + productId);
+                return;
+            }
+
+            var size = product.GridLayoutInBox.boxSize;
+            PocketBoxMain.Instance.Log.LogInfo("[PB] BoxSize=" + size);
+
+            var box = SpawnEmptyBox(size);
+            PocketBoxMain.Instance.Log.LogInfo("[PB] Spawned Box object.");
+
+            // optional pickup
+            NoktaSingleton<InventoryManager>.Instance.AddBox(box.Data);
+            _interaction.CurrentInteractable = box.TryCast<IInteractable>();
+            _interaction.Interact(false, false);
+
+            PocketBoxMain.Instance.Log.LogInfo("[PB] Added to inventory + attempted pickup.");
+        }
+
+        private Label GetAimedLabelByScanningAllHits(Camera cam)
+        {
+            var ray = new Ray(cam.transform.position, cam.transform.forward);
+            float dist = PocketBoxMain.Instance.RayDistance.Value;
+
+            // IMPORTANT: include triggers
+            RaycastHit[] hits = Physics.RaycastAll(ray, dist, ~0, QueryTriggerInteraction.Collide);
+            if (hits == null || hits.Length == 0)
+            {
+                PocketBoxMain.Instance.Log.LogInfo("[PB] RaycastAll hit nothing. Distance=" + dist);
+                return null;
+            }
+
+            // Sort closest-first
+            hits = hits.OrderBy(h => h.distance).ToArray();
+
+            // Log first few hits so we can see what's blocking
+            int logCount = Math.Min(5, hits.Length);
+            for (int i = 0; i < logCount; i++)
+            {
+                var go = hits[i].collider != null ? hits[i].collider.gameObject : null;
+                if (go != null)
+                    PocketBoxMain.Instance.Log.LogInfo($"[PB] Hit[{i}] d={hits[i].distance:F2} name={go.name} layer={go.layer}");
+            }
+
+            // Scan each hit for a Label component (self/parent/child)
+            for (int i = 0; i < hits.Length; i++)
+            {
+                var go = hits[i].collider != null ? hits[i].collider.gameObject : null;
+                if (go == null) continue;
+
+                // Skip some obvious non-world interactables if you like (optional):
+                // if (go.name.Contains("Sidewalk") || go.name.Contains("Placing Mode")) continue;
+
+                var label = go.GetComponent<Label>();
+                if (label != null)
+                {
+                    PocketBoxMain.Instance.Log.LogInfo("[PB] Found Label on hit object: " + go.name);
+                    return label;
+                }
+
+                label = go.GetComponentInParent<Label>();
+                if (label != null)
+                {
+                    PocketBoxMain.Instance.Log.LogInfo("[PB] Found Label in parent of: " + go.name);
+                    return label;
+                }
+
+                label = go.GetComponentInChildren<Label>();
+                if (label != null)
+                {
+                    PocketBoxMain.Instance.Log.LogInfo("[PB] Found Label in children of: " + go.name);
+                    return label;
+                }
+            }
+
+            return null;
+        }
+
+        private int ResolveProductId(Label label)
+        {
+            var ds = label.DisplaySlot;
+            if (ds != null) return ds.ProductID;
+
+            var rs = label.RackSlot;
+            if (rs != null && rs.m_Data != null) return rs.m_Data.ProductID;
+
+            return -1;
+        }
+
+        private Box SpawnEmptyBox(BoxSize size)
+        {
+            var data = new BoxData();
+            data.Size = size;
+            return _boxGen.SpawnBox(new Vector3(0f, 0f, 0f), Quaternion.identity, data);
+        }
+
+        private bool IsInputSystemKeyPressedThisFrame(string keyPropertyName)
+        {
+            TryInitInputSystem();
+            if (!_inputSystemAvailable)
+                return false;
+
+            try
+            {
+                object keyboardCurrent = _keyboardCurrentProp.GetValue(null, null);
+                if (keyboardCurrent == null)
+                    return false;
+
+                var keyProp = _keyboardType.GetProperty(keyPropertyName, BindingFlags.Instance | BindingFlags.Public);
+                if (keyProp == null)
+                    return false;
+
+                object keyControl = keyProp.GetValue(keyboardCurrent, null);
+                if (keyControl == null)
+                    return false;
+
+                var wasPressedProp = keyControl.GetType().GetProperty("wasPressedThisFrame", BindingFlags.Instance | BindingFlags.Public);
+                if (wasPressedProp == null)
+                    return false;
+
+                object val = wasPressedProp.GetValue(keyControl, null);
+                return val is bool b && b;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void TryInitInputSystem()
+        {
+            if (_inputInitTried)
+                return;
+
+            _inputInitTried = true;
+
+            _keyboardType = Type.GetType("UnityEngine.InputSystem.Keyboard, Unity.InputSystem");
+            if (_keyboardType == null)
+            {
+                _inputSystemAvailable = false;
+                PocketBoxMain.Instance.Log.LogInfo("[PB] Unity Input System NOT found (Keyboard type missing).");
+                return;
+            }
+
+            _keyboardCurrentProp = _keyboardType.GetProperty("current", BindingFlags.Static | BindingFlags.Public);
+            if (_keyboardCurrentProp == null)
+            {
+                _inputSystemAvailable = false;
+                PocketBoxMain.Instance.Log.LogInfo("[PB] Unity Input System found, but Keyboard.current missing.");
+                return;
+            }
+
+            _inputSystemAvailable = true;
+            PocketBoxMain.Instance.Log.LogInfo("[PB] Unity Input System detected.");
+        }
+    }
+}

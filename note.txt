@@ -1,0 +1,10 @@
+Project: Supermarket Simulator modding (Unity 6, IL2CPP)
+Tools: BepInEx 6 + Il2CppInterop
+Status:
+- Working IL2CPP plugin
+- Input handled via Unity Input System reflection
+- RaycastAll + trigger scan to find Labels
+- Spawns correct box size from ProductSO.GridLayoutInBox.boxSize
+- Blocks spawn if player already holding a box
+- Supports F8/Insert + Right Click
+- Uses PlayerInteraction + BoxInteraction safely
